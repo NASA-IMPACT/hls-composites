@@ -363,6 +363,15 @@ def test_build_composite_lazy_reader_matches_block_kernel(output):
         np.testing.assert_array_equal(result[name].values, arr)
 
 
+def test_build_composite_is_independent_of_block_size():
+    # One block per pixel must give what one block for the whole tile gives.
+    whole = _lazy_composite().compute()
+    per_pixel = _lazy_composite(block_size=1)
+
+    assert per_pixel["EVI"].data.npartitions == 4
+    xr.testing.assert_identical(per_pixel.compute(), whole)
+
+
 def test_build_composite_raises_on_empty_granule_list():
     with pytest.raises(ValueError, match="at least one granule"):
         build_composite([])
