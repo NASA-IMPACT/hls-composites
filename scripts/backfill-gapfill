@@ -5,7 +5,12 @@
 
 Diffs the month's expected tiles against what the job monitor recorded, writes
 the difference to S3, and appends a sparse segment so the re-run flows through
-the feeder's normal backpressure instead of flooding the queue.
+the feeder's normal backpressure instead of flooding the queue. Each re-run is
+its entity's next attempt, so it gets its own record.
+
+Tiles whose latest record is AWAITING are queued or running, so they are left
+alone. With --stale-awaiting-hours, an AWAITING tile with no event for that
+long is re-run too, unless Batch still has its job queued or running.
 
 Queries the `records` table rather than the `state` view: `state` is built from
 an S3 Inventory delivered daily and lags, while `records` is written directly by
@@ -17,11 +22,16 @@ the monitor Lambda and is current.
 """
 
 import argparse
-import time
 
 import boto3
 
-from hls_composites.backfill.plan import Segment
+from hls_composites.backfill.athena import fetch_rows, run_query
+from hls_composites.backfill.records import (
+    AWAITING,
+    active_batch_jobs,
+    latest_records_sql,
+    stale_awaiting_sql,
+)
 from hls_composites.backfill.state import (
     DEFAULT_PLAN_KEY,
     DEFAULT_TILE_LIST_KEY,
@@ -59,48 +69,46 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tile-list-key", default=DEFAULT_TILE_LIST_KEY)
     parser.add_argument("--region", default="us-west-2")
     parser.add_argument(
+        "--stale-awaiting-hours",
+        type=int,
+        help="Also re-run AWAITING tiles with no event for this many hours",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true", help="Report the gap without editing the plan"
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.stale_awaiting_hours is not None and args.stale_awaiting_hours <= 0:
+        parser.error("--stale-awaiting-hours must be positive")
+    return args
 
 
-def run_query(athena, sql: str, database: str, output: str) -> str:
-    execution = athena.start_query_execution(
-        QueryString=sql,
-        QueryExecutionContext={"Database": database},
-        ResultConfiguration={"OutputLocation": output},
-    )["QueryExecutionId"]
-
-    while True:
-        status = athena.get_query_execution(QueryExecutionId=execution)[
-            "QueryExecution"
-        ]["Status"]
-        if status["State"] in ("SUCCEEDED", "FAILED", "CANCELLED"):
-            break
-        time.sleep(2)
-
-    if status["State"] != "SUCCEEDED":
-        raise SystemExit(
-            f"Athena query {status['State']}: {status.get('StateChangeReason')}"
-        )
-    return execution
+def in_flight_query(
+    database: str, year_month: YearMonth, stale_awaiting_hours: int | None
+) -> str:
+    """SQL for the month's latest AWAITING records, with whether each is stale."""
+    stale = "false"
+    if stale_awaiting_hours is not None:
+        stale = stale_awaiting_sql(stale_awaiting_hours)
+    return (
+        f"SELECT input_entity_id, batch_job_id, {stale} AS stale\n"
+        f"FROM ({latest_records_sql(database, [year_month])})\n"
+        f"WHERE current_state = '{AWAITING}'\n"
+    )
 
 
-def fetch_entity_ids(athena, execution: str) -> set[str]:
-    entity_ids: set[str] = set()
-    paginator = athena.get_paginator("get_query_results")
-    first_page = True
-    for page in paginator.paginate(QueryExecutionId=execution):
-        rows = page["ResultSet"]["Rows"]
-        if first_page:
-            # The first page repeats the column names as a row.
-            rows = rows[1:]
-            first_page = False
-        for row in rows:
-            value = row["Data"][0].get("VarCharValue")
-            if value:
-                entity_ids.add(value)
-    return entity_ids
+def in_flight_entities(batch, rows: list[dict[str, str | None]]) -> set[str]:
+    """Entities to leave alone: fresh AWAITING ones, and stale ones still active."""
+    stale_job_ids = [
+        row["batch_job_id"]
+        for row in rows
+        if row["stale"] == "true" and row["batch_job_id"]
+    ]
+    active = active_batch_jobs(batch, stale_job_ids) if stale_job_ids else set()
+    return {
+        str(row["input_entity_id"])
+        for row in rows
+        if row["stale"] != "true" or row["batch_job_id"] in active
+    }
 
 
 def main() -> None:
@@ -119,19 +127,32 @@ def main() -> None:
         year_month=period,
         settled=", ".join(f"'{state}'" for state in SETTLED_STATES),
     )
-    settled = fetch_entity_ids(
+    rows = fetch_rows(athena, run_query(athena, sql, args.database, args.athena_output))
+    settled = {row["input_entity_id"] for row in rows if row["input_entity_id"]}
+
+    sql = in_flight_query(args.database, args.year_month, args.stale_awaiting_hours)
+    awaiting = fetch_rows(
         athena, run_query(athena, sql, args.database, args.athena_output)
     )
+    batch = boto3.client("batch", region_name=args.region)
+    in_flight = in_flight_entities(batch, awaiting) - settled
 
     suffix = f"_{period}"
     settled_tiles = {
         entity.removesuffix(suffix) for entity in settled if entity.endswith(suffix)
     }
-    missing = [tile for tile in expected if tile not in settled_tiles]
+    in_flight_tiles = {
+        entity.removesuffix(suffix) for entity in in_flight if entity.endswith(suffix)
+    }
+    missing = [
+        tile
+        for tile in expected
+        if tile not in settled_tiles and tile not in in_flight_tiles
+    ]
 
     print(
         f"{period}: {len(settled_tiles):,} of {len(expected):,} tiles settled, "
-        f"{len(missing):,} to re-run"
+        f"{len(in_flight_tiles):,} in flight, {len(missing):,} to re-run"
     )
     if not missing:
         return
@@ -141,23 +162,8 @@ def main() -> None:
             print(f"... and {len(missing) - 20:,} more")
         return
 
-    subset_key = f"subsets/{period}-{int(time.time())}.txt"
-    s3.put_object(
-        Bucket=args.bucket, Key=subset_key, Body=("\n".join(missing) + "\n").encode()
-    )
-
-    stored = store.get()
-    stored.plan.segments.append(
-        Segment(
-            year_month=args.year_month,
-            submitted_count=0,
-            total_count=len(missing),
-            tiles_key=subset_key,
-        )
-    )
-    store.update(stored)
-
-    print(f"Wrote s3://{args.bucket}/{subset_key} and appended a sparse segment")
+    (segment,) = store.add_sparse_segments({args.year_month: missing}, resubmit=True)
+    print(f"Wrote s3://{args.bucket}/{segment.tiles_key} and appended a sparse segment")
 
 
 if __name__ == "__main__":

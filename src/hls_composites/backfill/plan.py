@@ -112,12 +112,18 @@ class Segment:
     `tiles_key` names an S3 object holding a tile subset. When set, the
     segment's units come from that object rather than the plan's tile list;
     this is how gap-fill work re-enters the queue.
+
+    `resubmit` marks a segment whose units may already have attempts on
+    record. Each unit is submitted as its entity's next attempt, at the cost
+    of a few S3 lookups per unit. Other segments submit every unit as
+    attempt 1.
     """
 
     year_month: YearMonth
     submitted_count: int
     total_count: int
     tiles_key: str | None = None
+    resubmit: bool = False
 
     @property
     def is_complete(self) -> bool:
@@ -168,6 +174,8 @@ class BackfillPlan:
             }
             if segment.tiles_key is not None:
                 entry["tiles_key"] = segment.tiles_key
+            if segment.resubmit:
+                entry["resubmit"] = True
             segments.append(entry)
         return json.dumps(
             {
@@ -190,6 +198,7 @@ class BackfillPlan:
                     submitted_count=entry["submitted_count"],
                     total_count=entry["total_count"],
                     tiles_key=entry.get("tiles_key"),
+                    resubmit=entry.get("resubmit", False),
                 )
                 for entry in data["segments"]
             ],

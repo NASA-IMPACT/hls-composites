@@ -7,19 +7,29 @@ overwriting a plan that moved underneath it.
 
 from __future__ import annotations
 
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import boto3
 from botocore.exceptions import ClientError
 
-from hls_composites.backfill.plan import BackfillPlan, parse_tile_list, tile_list_digest
+from hls_composites.backfill.plan import (
+    BackfillPlan,
+    Segment,
+    parse_tile_list,
+    tile_list_digest,
+)
+from hls_composites.models import YearMonth
 
 if TYPE_CHECKING:
     from mypy_boto3_s3.client import S3Client
 
 DEFAULT_PLAN_KEY = "plans/backfill.json"
 DEFAULT_TILE_LIST_KEY = "tiles/current.txt"
+SUBSET_PREFIX = "subsets"
+"""Prefix of the tile subsets that sparse segments point at."""
 
 _NOT_FOUND_CODES = frozenset({"NoSuchKey", "404"})
 _PRECONDITION_FAILED = "PreconditionFailed"
@@ -134,6 +144,51 @@ class PlanStore:
         body = ("\n".join(tiles) + "\n").encode()
         self.client.put_object(Bucket=self.bucket, Key=key, Body=body)
         return tile_list_digest(body)
+
+    def add_sparse_segments(
+        self,
+        tiles_by_month: Mapping[YearMonth, list[str]],
+        *,
+        resubmit: bool = False,
+        to_front: bool = False,
+    ) -> list[Segment]:
+        """Write each month's tiles to a subset and add a segment for it.
+
+        Segments keep the order of `tiles_by_month`. They go after every
+        other segment, or before them with `to_front`. Months with no tiles
+        get no segment.
+
+        Raises
+        ------
+        PlanConflictError
+            If the plan moved while the segments were being added.
+        """
+        stamp = int(time.time())
+        segments: list[Segment] = []
+        for year_month, tiles in tiles_by_month.items():
+            if not tiles:
+                continue
+            key = f"{SUBSET_PREFIX}/{year_month}-{stamp}.txt"
+            self.write_tile_list(key, tiles)
+            segments.append(
+                Segment(
+                    year_month=year_month,
+                    submitted_count=0,
+                    total_count=len(tiles),
+                    tiles_key=key,
+                    resubmit=resubmit,
+                )
+            )
+        if not segments:
+            return segments
+
+        stored = self.get()
+        if to_front:
+            stored.plan.segments[:0] = segments
+        else:
+            stored.plan.segments.extend(segments)
+        self.update(stored)
+        return segments
 
     def _get_object(self, key: str) -> tuple[bytes, str]:
         try:

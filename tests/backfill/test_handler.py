@@ -21,12 +21,14 @@ class StubSubmitter:
         self.accept = accept
         self.units = []
         self.threshold_checks = []
+        self.resubmit_flags = []
 
     def active_jobs_below_threshold(self, threshold):
         self.threshold_checks.append(threshold)
         return self.below_threshold
 
-    def submit_units(self, units):
+    def submit_units(self, units, *, resubmit=False):
+        self.resubmit_flags.append(resubmit)
         units = list(units)
         limit = len(units) if self.accept is None else min(self.accept, len(units))
         self.units.extend(units[:limit])
@@ -208,3 +210,17 @@ def test_sparse_segment_is_not_gated_by_the_plan_version(store, s3):
 
     assert result.submitted == 2
     assert submitter.units == [("60WWV", JUNE_2016), ("01GBH", JUNE_2016)]
+
+
+@pytest.mark.parametrize("resubmit", [False, True])
+def test_passes_the_segment_resubmit_flag_to_the_submitter(store, s3, resubmit):
+    s3.put_object(Bucket=BUCKET, Key="subsets/2016-06.txt", Body=b"16UEG\n")
+    seed(
+        store,
+        [Segment(JUNE_2016, 0, 1, tiles_key="subsets/2016-06.txt", resubmit=resubmit)],
+    )
+    submitter = StubSubmitter()
+
+    feed(store, submitter)
+
+    assert submitter.resubmit_flags == [resubmit]

@@ -37,6 +37,7 @@ class FeederFunction(Construct):
         construct_id: str,
         *,
         processing_bucket: s3.IBucket,
+        key_prefix: str,
         job_queue: batch.IJobQueue,
         job_definition: batch.IJobDefinition,
         job_definition_arn: str,
@@ -54,7 +55,12 @@ class FeederFunction(Construct):
         Parameters
         ----------
         processing_bucket:
-            Bucket holding the plan and the tile lists it indexes.
+            Bucket holding the plan and the tile lists it indexes. The job
+            monitor's records live there too.
+        key_prefix:
+            Prefix the job monitor writes its records under, in
+            `processing_bucket`. Resubmissions read it to find each entity's
+            next attempt.
         job_definition_arn:
             Revision-less job definition ARN. The SubmitJob grant covers it
             and any revision of it.
@@ -86,6 +92,7 @@ class FeederFunction(Construct):
             environment={
                 "PYTHONUNBUFFERED": "TRUE",
                 "PROCESSING_BUCKET_NAME": processing_bucket.bucket_name,
+                "PROCESSING_KEY_PREFIX": key_prefix,
                 "BACKFILL_PLAN_KEY": plan_key,
                 "BACKFILL_TILE_LIST_KEY": tile_list_key,
                 "BACKFILL_MAX_ACTIVE_JOBS": str(max_active_jobs),

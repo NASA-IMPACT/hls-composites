@@ -1,0 +1,178 @@
+#!/usr/bin/env -S uv run --group backfill --script
+# -*- mode: python -*-
+# vim: set ft=python:
+"""Queue a re-run of the tile-months whose latest record is a failure.
+
+Finds each entity's latest record in the `records` table. Those in a selected
+state go into one sparse segment per month, so the re-runs flow through the
+feeder's normal backpressure. Each re-run is its entity's next attempt, so it
+gets its own record.
+
+An entity's latest record is the one with the newest event. A fresh
+submission starts at attempt 1, so the latest record can have a lower attempt
+than an older one.
+
+AWAITING entities are queued or running, so they are left alone. With
+--stale-awaiting-hours, an AWAITING entity with no event for that long is
+re-run too, unless Batch still has its job queued or running.
+
+New segments go after every other segment, so they wait for the rest of the
+plan. Pass --to-front to run them next.
+
+The feeder that reads the plan decides the output bucket. Re-run backfill
+months on the backfill plan, and forward months on the forward plan
+(--plan-key).
+
+    scripts/backfill-redrive --bucket hls-composites-processing-dev \\
+        --database hls_composites_dev \\
+        --athena-output s3://hls-composites-processing-dev/athena-results/ --dry-run
+    scripts/backfill-redrive ... --year-month 2026-06 --to-front
+"""
+
+import argparse
+from collections import defaultdict
+
+import boto3
+
+from hls_composites.backfill.athena import fetch_rows, run_query
+from hls_composites.backfill.records import (
+    AWAITING,
+    active_batch_jobs,
+    latest_records_sql,
+    sql_list,
+    stale_awaiting_sql,
+)
+from hls_composites.backfill.state import DEFAULT_PLAN_KEY, PlanStore
+from hls_composites.models import YearMonth
+
+DEFAULT_STATES = ("FAILURE_NONRETRYABLE",)
+"""States re-run when no --state is given."""
+
+
+def year_month(text: str) -> YearMonth:
+    """argparse converter. Its name and error text are what a bad value prints."""
+    try:
+        return YearMonth.parse(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--bucket", required=True)
+    parser.add_argument("--database", required=True, help="Glue database name")
+    parser.add_argument("--athena-output", required=True, help="s3:// results prefix")
+    parser.add_argument("--plan-key", default=DEFAULT_PLAN_KEY)
+    parser.add_argument("--region", default="us-west-2")
+    parser.add_argument(
+        "--state",
+        action="append",
+        help=f"Re-run entities whose latest state is this (repeatable, "
+        f"default: {', '.join(DEFAULT_STATES)})",
+    )
+    parser.add_argument(
+        "--year-month",
+        type=year_month,
+        action="append",
+        help="Only re-run this month (repeatable, default: every month)",
+    )
+    parser.add_argument(
+        "--stale-awaiting-hours",
+        type=int,
+        help="Also re-run AWAITING entities with no event for this many hours",
+    )
+    parser.add_argument(
+        "--to-front",
+        action="store_true",
+        help="Put the new segments ahead of every other segment",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Report the re-runs without editing"
+    )
+    args = parser.parse_args()
+    if args.state and AWAITING in args.state:
+        parser.error(
+            f"--state {AWAITING} would re-run jobs that are still going; "
+            "use --stale-awaiting-hours"
+        )
+    if args.stale_awaiting_hours is not None and args.stale_awaiting_hours <= 0:
+        parser.error("--stale-awaiting-hours must be positive")
+    return args
+
+
+def build_query(
+    database: str,
+    states: list[str],
+    year_months: list[YearMonth] | None,
+    stale_awaiting_hours: int | None,
+) -> str:
+    selected = f"current_state IN ({sql_list(states)})"
+    if stale_awaiting_hours is not None:
+        selected = f"{selected}\n     OR {stale_awaiting_sql(stale_awaiting_hours)}"
+    return f"{latest_records_sql(database, year_months)}  AND ({selected})\n"
+
+
+def drop_active(
+    batch, rows: list[dict[str, str | None]]
+) -> list[dict[str, str | None]]:
+    """`rows` without the AWAITING entities whose Batch job is still active."""
+    awaiting = [row["batch_job_id"] for row in rows if row["current_state"] == AWAITING]
+    active = active_batch_jobs(batch, [job_id for job_id in awaiting if job_id])
+    for row in rows:
+        if row["batch_job_id"] in active:
+            print(
+                f"skipped: {row['input_entity_id']} job {row['batch_job_id']} is active"
+            )
+    return [row for row in rows if row["batch_job_id"] not in active]
+
+
+def tiles_by_month(rows: list[dict[str, str | None]]) -> dict[YearMonth, list[str]]:
+    """Group entity ids into tiles per month, in month order."""
+    grouped: dict[YearMonth, list[str]] = defaultdict(list)
+    for row in rows:
+        entity_id, period = row["input_entity_id"], row["year_month"]
+        if not entity_id or not period:
+            continue
+        tile_id = entity_id.removesuffix(f"_{period}")
+        if tile_id == entity_id:
+            print(f"skipped: entity id {entity_id!r} does not end in _{period}")
+            continue
+        grouped[YearMonth.parse(period)].append(tile_id)
+    return dict(sorted(grouped.items()))
+
+
+def main() -> None:
+    args = parse_args()
+    states = args.state or list(DEFAULT_STATES)
+
+    athena = boto3.client("athena", region_name=args.region)
+    sql = build_query(args.database, states, args.year_month, args.stale_awaiting_hours)
+    rows = fetch_rows(athena, run_query(athena, sql, args.database, args.athena_output))
+    if args.stale_awaiting_hours is not None:
+        rows = drop_active(boto3.client("batch", region_name=args.region), rows)
+        states = [*states, f"{AWAITING} (stale)"]
+    grouped = tiles_by_month(rows)
+
+    total = sum(len(tiles) for tiles in grouped.values())
+    print(f"{total:,} tile-months with latest state in {', '.join(states)}")
+    for month, tiles in grouped.items():
+        print(f"  {month}: {len(tiles):,}")
+    if not grouped or args.dry_run:
+        return
+
+    store = PlanStore(
+        bucket=args.bucket,
+        plan_key=args.plan_key,
+        client=boto3.client("s3", region_name=args.region),
+    )
+    segments = store.add_sparse_segments(grouped, resubmit=True, to_front=args.to_front)
+    where = "head" if args.to_front else "end"
+    print(f"\nAdded {len(segments)} segments at the {where} of {args.plan_key}")
+    for segment in segments:
+        print(f"  {segment.year_month}: s3://{args.bucket}/{segment.tiles_key}")
+
+
+if __name__ == "__main__":
+    main()
