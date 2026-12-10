@@ -19,6 +19,8 @@ Reports what would move unless --execute is passed.
 import argparse
 from collections import Counter
 from collections.abc import Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from typing import Any
 
 import boto3
@@ -26,6 +28,9 @@ from batch_event_job_monitor import RetryMessage
 
 VISIBILITY_TIMEOUT_SECONDS = 900
 """How long received messages stay hidden, so one run never sees them twice."""
+
+SQS_BATCH_SIZE = 10
+"""Most entries SQS accepts in one receive or batch call."""
 
 
 def parse_args() -> argparse.Namespace:
@@ -43,6 +48,12 @@ def parse_args() -> argparse.Namespace:
         help="Examine at most this many messages (default: the DLQ's starting depth)",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=8,
+        help="Batches of messages moved at the same time (default: 8)",
+    )
+    parser.add_argument(
         "--execute", action="store_true", help="Move messages instead of reporting"
     )
     return parser.parse_args()
@@ -55,8 +66,8 @@ def queue_depth(sqs, queue_url: str) -> int:
     return int(attributes["ApproximateNumberOfMessages"])
 
 
-def receive(sqs, queue_url: str, limit: int) -> Iterator[dict[str, Any]]:
-    """Yield up to `limit` distinct messages, hiding each from other readers.
+def receive(sqs, queue_url: str, limit: int) -> Iterator[list[dict[str, Any]]]:
+    """Yield batches of up to `limit` distinct messages, hiding each from other readers.
 
     The limit is what ends the run: a redriven job that fails quickly lands back
     on this queue as a new message, and would otherwise be picked up again.
@@ -65,16 +76,108 @@ def receive(sqs, queue_url: str, limit: int) -> Iterator[dict[str, Any]]:
     while len(seen) < limit:
         messages = sqs.receive_message(
             QueueUrl=queue_url,
-            MaxNumberOfMessages=min(10, limit - len(seen)),
+            MaxNumberOfMessages=min(SQS_BATCH_SIZE, limit - len(seen)),
             WaitTimeSeconds=2,
             VisibilityTimeout=VISIBILITY_TIMEOUT_SECONDS,
         ).get("Messages", [])
         if not messages:
             return
-        for message in messages:
-            if message["MessageId"] not in seen:
-                seen.add(message["MessageId"])
-                yield message
+        batch = [m for m in messages if m["MessageId"] not in seen]
+        seen.update(m["MessageId"] for m in batch)
+        if batch:
+            yield batch
+
+
+@dataclass
+class BatchResult:
+    moved: list[RetryMessage] = field(default_factory=list)
+    returned: list[str] = field(default_factory=list)
+    """Receipt handles to make visible again in the DLQ."""
+    not_selected: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+def move_batch(
+    sqs,
+    source: str,
+    target: str,
+    messages: list[dict[str, Any]],
+    states: list[str] | None,
+    execute: bool,
+) -> BatchResult:
+    result = BatchResult()
+    selected: list[tuple[dict[str, Any], RetryMessage]] = []
+    for message in messages:
+        try:
+            retry = RetryMessage.from_json(message["Body"])
+        except (TypeError, ValueError) as error:
+            result.errors.append(
+                f"unparseable, left in DLQ: {message['MessageId']}: {error}"
+            )
+            result.not_selected += 1
+            result.returned.append(message["ReceiptHandle"])
+            continue
+        if states and retry.state not in states:
+            result.not_selected += 1
+            result.returned.append(message["ReceiptHandle"])
+            continue
+        selected.append((message, retry))
+
+    if not selected:
+        return result
+    if not execute:
+        result.moved = [retry for _, retry in selected]
+        result.returned.extend(message["ReceiptHandle"] for message, _ in selected)
+        return result
+
+    # Send first: a crash between these calls duplicates a retry rather than
+    # losing the job.
+    sent = sqs.send_message_batch(
+        QueueUrl=target,
+        Entries=[
+            {"Id": str(i), "MessageBody": message["Body"]}
+            for i, (message, _) in enumerate(selected)
+        ],
+    )
+    for failure in sent.get("Failed", []):
+        message, _ = selected[int(failure["Id"])]
+        result.errors.append(
+            f"send failed, left in DLQ: {message['MessageId']}: "
+            f"{failure.get('Code')}: {failure.get('Message')}"
+        )
+        result.not_selected += 1
+        result.returned.append(message["ReceiptHandle"])
+
+    sent_ids = [int(success["Id"]) for success in sent.get("Successful", [])]
+    if not sent_ids:
+        return result
+    deleted = sqs.delete_message_batch(
+        QueueUrl=source,
+        Entries=[
+            {"Id": str(i), "ReceiptHandle": selected[i][0]["ReceiptHandle"]}
+            for i in sent_ids
+        ],
+    )
+    for failure in deleted.get("Failed", []):
+        message, _ = selected[int(failure["Id"])]
+        result.errors.append(
+            f"delete failed, job sent twice: {message['MessageId']}: "
+            f"{failure.get('Code')}: {failure.get('Message')}"
+        )
+    result.moved = [selected[i][1] for i in sent_ids]
+    return result
+
+
+def make_visible(sqs, queue_url: str, handles: list[str]) -> None:
+    for start in range(0, len(handles), SQS_BATCH_SIZE):
+        chunk = handles[start : start + SQS_BATCH_SIZE]
+        sqs.change_message_visibility_batch(
+            QueueUrl=queue_url,
+            Entries=[
+                {"Id": str(i), "ReceiptHandle": handle, "VisibilityTimeout": 0}
+                for i, handle in enumerate(chunk)
+            ],
+        )
 
 
 def main() -> None:
@@ -92,40 +195,44 @@ def main() -> None:
     selected: Counter[tuple[str, int]] = Counter()
     not_selected = 0
     returned_to_dlq: list[str] = []
-    try:
-        for message in receive(sqs, source, limit):
-            handle = message["ReceiptHandle"]
-            try:
-                retry = RetryMessage.from_json(message["Body"])
-            except (TypeError, ValueError) as error:
-                print(f"unparseable, left in DLQ: {message['MessageId']}: {error}")
-                not_selected += 1
-                returned_to_dlq.append(handle)
-                continue
 
-            if args.state and retry.state not in args.state:
-                not_selected += 1
-                returned_to_dlq.append(handle)
-                continue
-
-            if args.execute:
-                # Send first: a crash between these calls duplicates a retry
-                # rather than losing the job.
-                sqs.send_message(QueueUrl=target, MessageBody=message["Body"])
-                sqs.delete_message(QueueUrl=source, ReceiptHandle=handle)
-            else:
-                returned_to_dlq.append(handle)
-
+    def record(future: Future[BatchResult]) -> None:
+        nonlocal not_selected
+        result = future.result()
+        not_selected += result.not_selected
+        returned_to_dlq.extend(result.returned)
+        for error in result.errors:
+            print(error)
+        for retry in result.moved:
             selected[(retry.state, retry.attempt)] += 1
             print(
                 f"{verb}: {retry.output_entity_id} "
                 f"state={retry.state} attempt={retry.attempt}"
             )
+
+    try:
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            pending: set[Future[BatchResult]] = set()
+            for batch in receive(sqs, source, limit):
+                pending.add(
+                    pool.submit(
+                        move_batch,
+                        sqs,
+                        source,
+                        target,
+                        batch,
+                        args.state,
+                        args.execute,
+                    )
+                )
+                if len(pending) >= 2 * args.workers:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        record(future)
+            for future in wait(pending).done:
+                record(future)
     finally:
-        for handle in returned_to_dlq:
-            sqs.change_message_visibility(
-                QueueUrl=source, ReceiptHandle=handle, VisibilityTimeout=0
-            )
+        make_visible(sqs, source, returned_to_dlq)
 
     print(f"\n{sum(selected.values()):,} {verb}, {not_selected:,} left in DLQ")
     for (state, attempt), count in sorted(selected.items()):
