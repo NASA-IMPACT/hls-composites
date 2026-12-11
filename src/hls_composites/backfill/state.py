@@ -27,7 +27,10 @@ if TYPE_CHECKING:
     from mypy_boto3_s3.client import S3Client
 
 DEFAULT_PLAN_KEY = "plans/backfill.json"
-DEFAULT_TILE_LIST_KEY = "tiles/current.txt"
+DEFAULT_BACKFILL_TILE_LIST_KEY = "tiles/backfill.txt"
+"""The backfill plan's tile list. Frozen while the backfill runs."""
+DEFAULT_FORWARD_TILE_LIST_KEY = "tiles/current.txt"
+"""The live tile list the month opener copies for each forward month."""
 SUBSET_PREFIX = "subsets"
 """Prefix of the tile subsets that sparse segments point at."""
 

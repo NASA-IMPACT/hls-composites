@@ -69,8 +69,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--state",
         action="append",
-        help=f"Re-run entities whose latest state is this (repeatable, "
-        f"default: {', '.join(DEFAULT_STATES)})",
+        help=(
+            "Re-run entities whose latest state is this (repeatable, "
+            f"default: {', '.join(DEFAULT_STATES)})"
+        ),
     )
     parser.add_argument(
         "--year-month",

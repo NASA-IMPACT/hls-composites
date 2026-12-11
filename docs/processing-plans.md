@@ -106,8 +106,8 @@ That costs about six S3 requests per unit, so only segments that re-run earlier 
 
 ### `scripts/backfill-init`
 
-Creates a new plan with one dense segment per month. Upload the tile list first. The script refuses to overwrite an
-existing plan.
+Creates a new plan with one dense segment per month. Upload the tile list first. The tile list defaults to
+`tiles/backfill.txt`, the backfill feeder's `BACKFILL_TILE_LIST_KEY`. The script refuses to overwrite an existing plan.
 
 ### Month opener
 
@@ -121,6 +121,9 @@ segment for the month.
 Re-runs the tiles of one month that never finished. It compares the expected tile list with the `records` table. A
 tile is left out if any of its records is `SUCCESS` or `FAILURE_NO_INPUTS`. A tile is also left out if its latest
 record is `AWAITING`, because its job is queued or running. The rest go into one sparse segment at the end of the plan.
+
+The expected tile list defaults to `tiles/backfill.txt`. For a forward month, pass the month's copy with
+`--tile-list-key tiles/<YYYY-MM>.txt` and the forward plan with `--plan-key`.
 
 ### `scripts/backfill-redrive`
 

@@ -15,8 +15,8 @@ from typing import Any, Literal
 from batch_event_job_monitor import S3RecordStore
 
 from hls_composites.backfill.state import (
+    DEFAULT_BACKFILL_TILE_LIST_KEY,
     DEFAULT_PLAN_KEY,
-    DEFAULT_TILE_LIST_KEY,
     PlanStore,
     TileListMismatchError,
 )
@@ -161,7 +161,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     result = backfill_feeder(
         store=store,
         submitter=submitter,
-        tile_list_key=os.environ.get("BACKFILL_TILE_LIST_KEY", DEFAULT_TILE_LIST_KEY),
+        tile_list_key=os.environ.get(
+            "BACKFILL_TILE_LIST_KEY", DEFAULT_BACKFILL_TILE_LIST_KEY
+        ),
         max_active_jobs=int(os.environ["BACKFILL_MAX_ACTIVE_JOBS"]),
         submit_count=int(event["submit_count"]),
     )
