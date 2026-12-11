@@ -16,7 +16,7 @@ from aws_cdk import (
     aws_glue as glue,
     aws_sqs as sqs,
 )
-from batch_event_job_monitor.models import ExitCodeOutcomesBuilder, RetryPolicy
+from batch_event_job_monitor.models import RetryPolicy
 from batch_event_job_monitor_cdk import (
     AthenaOutputsTable,
     AthenaStateTable,
@@ -31,11 +31,8 @@ from batch_event_job_monitor_cdk import (
 )
 from constructs import Construct
 
-from hls_composites.exit_codes import NO_INPUTS
+from hls_composites.backfill.outcomes import EXIT_CODE_OUTCOMES
 from hls_composites.models import JOB_TYPE
-
-NO_INPUTS_STATE = "FAILURE_NO_INPUTS"
-"""State recorded when a tile-month had no granules to composite."""
 
 STATE_INVENTORY_ID = "state"
 OUTPUTS_INVENTORY_ID = "outputs"
@@ -167,11 +164,7 @@ class JobMonitoring(Construct):
                 job_queue=job_queue,
                 job_definition=job_definition,
                 retry_policy=RetryPolicy(max_attempts=retry_max_attempts),
-                exit_code_outcomes=(
-                    ExitCodeOutcomesBuilder()
-                    .add(NO_INPUTS, NO_INPUTS_STATE, dlq=False)
-                    .build()
-                ),
+                exit_code_outcomes=EXIT_CODE_OUTCOMES,
                 tracked_statuses=["RUNNABLE", "SUCCEEDED", "FAILED"],
             )
         }

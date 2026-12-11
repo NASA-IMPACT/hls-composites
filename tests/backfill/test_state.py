@@ -102,3 +102,42 @@ def test_read_tile_list_returns_tiles_and_digest(store, s3):
 def test_read_tile_list_raises_when_absent(store):
     with pytest.raises(PlanNotFoundError):
         store.read_tile_list("backfill/missing.txt")
+
+
+JUNE_2016 = YearMonth(2016, 6)
+JULY_2016 = YearMonth(2016, 7)
+
+
+def test_add_sparse_segments_appends_one_resubmit_segment_per_month(store):
+    store.create(a_plan())
+
+    added = store.add_sparse_segments(
+        {JUNE_2016: ["14TPN", "16UEG"], JULY_2016: ["14TPN"]}, resubmit=True
+    )
+
+    segments = store.get().plan.segments
+    assert segments[1:] == added
+    assert [(s.year_month, s.total_count, s.resubmit) for s in added] == [
+        (JUNE_2016, 2, True),
+        (JULY_2016, 1, True),
+    ]
+    tiles, _ = store.read_tile_list(added[0].tiles_key)
+    assert tiles == ["14TPN", "16UEG"]
+
+
+def test_add_sparse_segments_to_front_keeps_month_order(store):
+    store.create(a_plan())
+
+    store.add_sparse_segments(
+        {JUNE_2016: ["14TPN"], JULY_2016: ["14TPN"]}, to_front=True
+    )
+
+    months = [s.year_month for s in store.get().plan.segments]
+    assert months == [JUNE_2016, JULY_2016, YearMonth(2013, 4)]
+
+
+def test_add_sparse_segments_skips_empty_months_and_leaves_plan_alone(store):
+    created = store.create(a_plan())
+
+    assert store.add_sparse_segments({JUNE_2016: []}) == []
+    assert store.get().etag == created.etag

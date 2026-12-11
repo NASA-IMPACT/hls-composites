@@ -12,9 +12,11 @@ import os
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from batch_event_job_monitor import S3RecordStore
+
 from hls_composites.backfill.state import (
+    DEFAULT_BACKFILL_TILE_LIST_KEY,
     DEFAULT_PLAN_KEY,
-    DEFAULT_TILE_LIST_KEY,
     PlanStore,
     TileListMismatchError,
 )
@@ -102,7 +104,7 @@ def backfill_feeder(
     end = min(start + submit_count, segment.total_count)
     units = [(segment_tiles[index], segment.year_month) for index in range(start, end)]
 
-    submitted = submitter.submit_units(units)
+    submitted = submitter.submit_units(units, resubmit=segment.resubmit)
     if submitted == 0:
         logger.warning(
             "Nothing submitted for %s, leaving the plan alone", segment.year_month
@@ -151,11 +153,17 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         job_queue=os.environ["BATCH_QUEUE_NAME"],
         job_definition=os.environ["BATCH_JOB_DEFINITION_NAME"],
         output_bucket=os.environ["OUTPUT_BUCKET_NAME"],
+        record_store=S3RecordStore(
+            bucket=processing_bucket,
+            key_prefix=os.environ.get("PROCESSING_KEY_PREFIX", ""),
+        ),
     )
     result = backfill_feeder(
         store=store,
         submitter=submitter,
-        tile_list_key=os.environ.get("BACKFILL_TILE_LIST_KEY", DEFAULT_TILE_LIST_KEY),
+        tile_list_key=os.environ.get(
+            "BACKFILL_TILE_LIST_KEY", DEFAULT_BACKFILL_TILE_LIST_KEY
+        ),
         max_active_jobs=int(os.environ["BACKFILL_MAX_ACTIVE_JOBS"]),
         submit_count=int(event["submit_count"]),
     )
