@@ -3,6 +3,7 @@
 import time
 from collections.abc import Callable
 from datetime import date
+from functools import partial
 from typing import Literal
 
 import numpy as np
@@ -562,25 +563,35 @@ def read_band_with_retry[ReadResult](
     raise last_error
 
 
-BLOCK_SIZE = 512  # spatial chunk we fuse over; 2x the inputs' 256 px tiling
+INPUT_BLOCK_SIZE = 256
+"""Internal tile size of the HLS input COGs."""
+
+BLOCK_SIZE = 2 * INPUT_BLOCK_SIZE
+"""Default spatial chunk the composite kernel fuses over.
+
+Keep block sizes a multiple of `INPUT_BLOCK_SIZE`, so each input tile is read
+by exactly one block.
+"""
 
 
-def _default_da_opener(url: str) -> xr.DataArray:
-    """Open one band asset lazily, chunked to the HLS native block size.
+def _default_da_opener(url: str, block_size: int = BLOCK_SIZE) -> xr.DataArray:
+    """Open one band asset lazily, chunked to the composite's block size.
 
     Parameters
     ----------
     url : str
         S3 or local URL of the band's GeoTIFF asset (see `asset_url`).
+    block_size : int, optional
+        Spatial chunk edge length in pixels, by default `BLOCK_SIZE`.
 
     Returns
     -------
     xarray.DataArray
-        Lazy, dask-backed `(y, x)` array chunked at `BLOCK_SIZE`, carrying
+        Lazy, dask-backed `(y, x)` array chunked at `block_size`, carrying
         the raster's CRS/transform via the `rio` accessor.
     """
     array = rioxarray.open_rasterio(
-        url, chunks={"x": BLOCK_SIZE, "y": BLOCK_SIZE}, lock=False
+        url, chunks={"x": block_size, "y": block_size}, lock=False
     )
     # open_rasterio's return type spans DataArray/Dataset/list; a single-asset
     # COG always yields a DataArray.
@@ -626,12 +637,13 @@ def build_composite(
     bands: list[BandSpec] | None = None,
     indices: list[Index] | None = None,
     output: CompositeOutput = "indexes",
-    opener=_default_da_opener,
+    opener=None,
+    block_size: int = BLOCK_SIZE,
 ) -> xr.Dataset:
     """Build a lazy composite Dataset from a list of granules.
 
-    Reads each band across all granules lazily (dask-chunked at the HLS native
-    block size), then applies the entire masking / median-EVI2 selection /
+    Reads each band across all granules lazily (dask-chunked at `block_size`),
+    then applies the entire masking / median-EVI2 selection /
     aggregation steps as a single fused `xr.map_blocks` kernel per spatial
     block (see `_composite_block`). The returned Dataset is lazy; computation
     streams block-by-block when it is written or `.compute()`-ed, keeping
@@ -653,9 +665,14 @@ def build_composite(
     output : {"indexes", "bands"}, optional
         Whether to composite the spectral indices (the default) or the raw
         reflectance bands.
-    opener : callable, optional
+    opener : callable or None, optional
         Function taking a URL and returning a lazy `(y, x)` DataArray, passed
-        through to `read_band_with_retry`. Overridable for testing.
+        through to `read_band_with_retry`. None opens each asset with
+        rioxarray, chunked at `block_size`. Overridable for testing.
+    block_size : int, optional
+        Spatial block edge length in pixels, by default `BLOCK_SIZE`. Peak
+        memory per dask thread grows with its square (see
+        `hls_composites.resources`).
 
     Returns
     -------
@@ -676,6 +693,8 @@ def build_composite(
         bands = DEFAULT_BANDS
     if indices is None:
         indices = DEFAULT_INDICES
+    if opener is None:
+        opener = partial(_default_da_opener, block_size=block_size)
 
     data_vars: dict[str, xr.DataArray] = {}
     for band in bands:
@@ -684,7 +703,7 @@ def build_composite(
         ]
         data_vars[band.name] = xr.concat(arrays, dim="time")
     stacked = xr.Dataset(data_vars).chunk(
-        {"time": -1, "y": BLOCK_SIZE, "x": BLOCK_SIZE}
+        {"time": -1, "y": block_size, "x": block_size}
     )
 
     template2d = stacked[FMASK.name].isel(time=0, drop=True)
