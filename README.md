@@ -122,3 +122,5 @@ This project is deployed with the CDK:
 - `prod` environment deployed on every release
 
 See [docs/deployment.md](docs/deployment.md) for the stack's resources, configuration, and how to submit jobs by hand.
+
+See [docs/processing-plans.md](docs/processing-plans.md) for how the feeders decide which tile-months to submit.
