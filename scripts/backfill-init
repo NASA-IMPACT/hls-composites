@@ -10,7 +10,7 @@ plan's `plan_version`, which the feeder re-checks on every tick.
 Refuses to overwrite an existing plan; use `scripts/backfill-rewind` to change
 one that is already running.
 
-    aws s3 cp HLS.land.tiles.txt s3://hls-composites-processing-dev/tiles.txt
+    aws s3 cp HLS.land.tiles.txt s3://hls-composites-processing-dev/tiles/backfill.txt
     scripts/backfill-init --bucket hls-composites-processing-dev --month-end 2026-08
 
 To hold some months back, list them one `YYYY-MM` per line and pass the file
@@ -34,7 +34,7 @@ from hls_composites.backfill.plan import (
     parse_year_month_list,
 )
 from hls_composites.backfill.state import (
-    DEFAULT_TILE_LIST_KEY,
+    DEFAULT_BACKFILL_TILE_LIST_KEY,
     PlanNotFoundError,
     PlanStore,
 )
@@ -63,8 +63,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--tile-list-key",
-        default=DEFAULT_TILE_LIST_KEY,
-        help=f"Tile list key within --bucket (default {DEFAULT_TILE_LIST_KEY})",
+        default=DEFAULT_BACKFILL_TILE_LIST_KEY,
+        help=f"Tile list key within --bucket (default {DEFAULT_BACKFILL_TILE_LIST_KEY})",
     )
     parser.add_argument(
         "--tile-list-source",
