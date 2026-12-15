@@ -22,6 +22,7 @@ from hls_composites.aws import (
     requester_pays_env,
     upload_directory,
 )
+from hls_composites.bands import DEFAULT_BANDS
 from hls_composites.browse import write_browse_images
 from hls_composites.composite import (
     CompositeOutput,
@@ -39,6 +40,7 @@ from hls_composites.resources import (
     default_max_workers,
     plan_compute,
 )
+from hls_composites.staging import download_granules
 
 ProgressCallback = Callable[[str], None]
 
@@ -162,11 +164,20 @@ def create_composite(
                     f"Estimated peak memory exceeds the {memory_limit // 2**20} MiB "
                     "limit even with one dask thread"
                 )
-            composite = build_composite(
-                granules, output=output, block_size=plan.block_size
-            )
-            with dask.config.set(num_workers=plan.workers):
-                computed = composite.compute()
+
+            with tempfile.TemporaryDirectory() as input_dir:
+                on_progress(f"Downloading {len(granules)} granules")
+                local_granules = download_granules(
+                    s3_client, granules, DEFAULT_BANDS, Path(input_dir)
+                )
+                composite = build_composite(
+                    local_granules,
+                    bands=DEFAULT_BANDS,
+                    output=output,
+                    block_size=plan.block_size,
+                )
+                with dask.config.set(num_workers=plan.workers):
+                    computed = composite.compute()
             dest = work_dir / granule_id
             rasters = write_rasters(
                 computed,
