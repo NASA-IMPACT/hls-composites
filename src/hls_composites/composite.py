@@ -5,9 +5,14 @@ from datetime import date
 from functools import partial
 from typing import Literal
 
+import dask.array as da
 import numpy as np
+import rasterio
 import rioxarray
 import xarray as xr
+from dask.base import tokenize
+from dask.delayed import delayed
+from rasterio.windows import Window
 
 from hls_composites.bands import (
     DEFAULT_BANDS,
@@ -524,25 +529,43 @@ by exactly one block.
 """
 
 
-def _default_da_opener(url: str, block_size: int = BLOCK_SIZE) -> xr.DataArray:
-    """Open one band asset lazily, chunked to the composite's block size.
+ReadWindow = Callable[[str, slice, slice], np.ndarray]
+"""Reads rows x cols of a band asset's first band, as `(rows, cols)` numpy."""
+
+
+def _read_window(url: str, rows: slice, cols: slice) -> np.ndarray:
+    """Read one window of a band asset with rasterio.
 
     Parameters
     ----------
     url : str
         Location of the band's GeoTIFF asset (see `asset_url`).
-    block_size : int, optional
-        Spatial chunk edge length in pixels, by default `BLOCK_SIZE`.
+    rows, cols : slice
+        Pixel window to read, with explicit start and stop.
+
+    Returns
+    -------
+    numpy.ndarray
+        The window's pixels, shaped `(rows, cols)`, in the asset's dtype.
+    """
+    with rasterio.open(url) as src:
+        return src.read(1, window=Window.from_slices(rows, cols))
+
+
+def _reference_grid(url: str) -> xr.DataArray:
+    """Open one band asset lazily, for its shape, coords, CRS and attrs.
+
+    Parameters
+    ----------
+    url : str
+        Location of a band's GeoTIFF asset (see `asset_url`).
 
     Returns
     -------
     xarray.DataArray
-        Lazy, dask-backed `(y, x)` array chunked at `block_size`, carrying
-        the raster's CRS/transform via the `rio` accessor.
+        Lazy `(y, x)` array. Its pixels are never read.
     """
-    array = rioxarray.open_rasterio(
-        url, chunks={"x": block_size, "y": block_size}, lock=False
-    )
+    array = rioxarray.open_rasterio(url)
     # open_rasterio's return type spans DataArray/Dataset/list; a single-asset
     # COG always yields a DataArray.
     assert isinstance(array, xr.DataArray)
@@ -551,35 +574,41 @@ def _default_da_opener(url: str, block_size: int = BLOCK_SIZE) -> xr.DataArray:
     return array
 
 
-def _map_block_kernel(
-    ds_block: xr.Dataset,
+def _composite_window(
+    rows: slice,
+    cols: slice,
     *,
+    urls: dict[BandSpec, list[str]],
     dates: list[date],
     indices: list[Index],
-    bands: list[BandSpec],
     output: CompositeOutput,
-) -> xr.Dataset:
-    """Run `_composite_block` on one spatial block, wrapped for `xr.map_blocks`.
+    read_window: ReadWindow,
+) -> dict[str, np.ndarray]:
+    """Read one block's full temporal stack and composite it.
 
-    Receives an in-memory `Dataset` block (one spatial chunk, full time axis),
-    delegates the numpy work to `_composite_block`, and re-wraps the
-    outputs into a `Dataset` that reuses the block's `(y, x)` coords (and thus
-    its CRS/transform).
+    Each band's stack is read straight into one `(T, rows, cols)` array, so
+    the only per-observation memory is the stack and `_composite_block`'s
+    working set.
     """
-    reflectance = {b: ds_block[b.name].values for b in bands if b.is_reflectance}
-    fmask = ds_block[FMASK.name].values
-    out = _composite_block(reflectance, fmask, dates, indices, output)
-    # Carry every non-temporal coord through (y, x, and the CRS's spatial_ref)
-    # so the returned block matches the template map_blocks validates against.
-    coords = {
-        name: coord
-        for name, coord in ds_block.coords.items()
-        if "time" not in coord.dims
-    }
-    return xr.Dataset(
-        {name: (("y", "x"), array) for name, array in out.items()},
-        coords=coords,
-    )
+    shape = (len(dates), rows.stop - rows.start, cols.stop - cols.start)
+    stacks: dict[BandSpec, np.ndarray] = {}
+    # Otherwise every open lists the asset's directory, which holds every
+    # downloaded asset of the composite, to look for sidecar files.
+    with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR"):
+        for band, band_urls in urls.items():
+            stack = np.empty(shape, dtype=band.dtype)
+            for t, url in enumerate(band_urls):
+                stack[t] = read_window(url, rows, cols)
+            stacks[band] = stack
+    reflectance = {b: stack for b, stack in stacks.items() if b.is_reflectance}
+    return _composite_block(reflectance, stacks[FMASK], dates, indices, output)
+
+
+def _edges(size: int, block_size: int) -> list[slice]:
+    return [
+        slice(start, min(start + block_size, size))
+        for start in range(0, size, block_size)
+    ]
 
 
 def build_composite(
@@ -587,17 +616,17 @@ def build_composite(
     bands: list[BandSpec] | None = None,
     indices: list[Index] | None = None,
     output: CompositeOutput = "indexes",
-    opener=None,
+    read_window: ReadWindow | None = None,
+    grid: xr.DataArray | None = None,
     block_size: int = BLOCK_SIZE,
 ) -> xr.Dataset:
     """Build a lazy composite Dataset from a list of granules.
 
-    Reads each band across all granules lazily (dask-chunked at `block_size`),
-    then applies the entire masking / median-EVI2 selection /
-    aggregation steps as a single fused `xr.map_blocks` kernel per spatial
-    block (see `_composite_block`). The returned Dataset is lazy; computation
-    streams block-by-block when it is written or `.compute()`-ed, keeping
-    memory bounded to roughly one block's temporal stack.
+    Makes one dask task per spatial block. Each task reads that block's
+    window from every band of every granule and composites it with
+    `_composite_block`. The graph therefore grows with the number of blocks
+    only, not with the number of granules. The returned Dataset is lazy, and
+    memory per dask thread is bounded to one block's temporal stack.
 
     Parameters
     ----------
@@ -615,10 +644,13 @@ def build_composite(
     output : {"indexes", "bands"}, optional
         Whether to composite the spectral indices (the default) or the raw
         reflectance bands.
-    opener : callable or None, optional
-        Function taking a URL and returning a lazy `(y, x)` DataArray. None
-        opens each asset with rioxarray, chunked at `block_size`. Overridable
-        for testing.
+    read_window : callable or None, optional
+        Function taking a URL and row and column slices, and returning that
+        window as a numpy array. None reads with rasterio. Overridable for
+        testing.
+    grid : xarray.DataArray or None, optional
+        `(y, x)` array whose shape, coords and attrs the outputs take. None
+        opens the first granule's QA band. Overridable for testing.
     block_size : int, optional
         Spatial block edge length in pixels, by default `BLOCK_SIZE`. Peak
         memory per dask thread grows with its square (see
@@ -643,44 +675,63 @@ def build_composite(
         bands = DEFAULT_BANDS
     if indices is None:
         indices = DEFAULT_INDICES
-    if opener is None:
-        opener = partial(_default_da_opener, block_size=block_size)
+    if read_window is None:
+        read_window = _read_window
+    if grid is None:
+        grid = _reference_grid(asset_url(granules[0], FMASK))
 
-    data_vars: dict[str, xr.DataArray] = {}
-    for band in bands:
-        arrays = [opener(asset_url(g, band)) for g in granules]
-        data_vars[band.name] = xr.concat(arrays, dim="time")
-    stacked = xr.Dataset(data_vars).chunk(
-        {"time": -1, "y": block_size, "x": block_size}
-    )
-
-    template2d = stacked[FMASK.name].isel(time=0, drop=True)
     written = output_bands(
         [band for band in bands if band.is_reflectance]
         if output == "bands"
         else indices
     )
-    template = xr.Dataset(
-        {layer.name: xr.zeros_like(template2d, dtype=layer.dtype) for layer in written}
+    kernel = partial(
+        _composite_window,
+        urls={band: [asset_url(g, band) for g in granules] for band in bands},
+        dates=[g.date for g in granules],
+        indices=indices,
+        output=output,
+        read_window=read_window,
     )
+    name = f"composite-block-{tokenize(kernel, grid.shape, block_size)}"
+    run_block = delayed(kernel, pure=True)
+    blocks = [
+        [
+            (rows, cols, run_block(rows, cols, dask_key_name=(name, i, j)))
+            for j, cols in enumerate(_edges(grid.shape[1], block_size))
+        ]
+        for i, rows in enumerate(_edges(grid.shape[0], block_size))
+    ]
 
-    dates = [g.date for g in granules]
-    composite = xr.map_blocks(
-        _map_block_kernel,
-        stacked,
-        kwargs={
-            "dates": dates,
-            "indices": indices,
-            "bands": bands,
-            "output": output,
-        },
-        template=template,
-    )
-
+    coords = {
+        coord_name: coord
+        for coord_name, coord in grid.coords.items()
+        if set(coord.dims) <= {"y", "x"}
+    }
+    data_vars = {}
     for layer in written:
-        composite[layer.name].attrs["nodata"] = layer.nodata
-        composite[layer.name].attrs["long_name"] = layer.long_name
-        composite[layer.name].attrs["predictor"] = layer.predictor
+        array = da.block(
+            [
+                [
+                    da.from_delayed(
+                        block[layer.name],
+                        shape=(rows.stop - rows.start, cols.stop - cols.start),
+                        dtype=layer.dtype,
+                    )
+                    for rows, cols, block in row
+                ]
+                for row in blocks
+            ]
+        )
+        attrs = {
+            **grid.attrs,
+            "nodata": layer.nodata,
+            "long_name": layer.long_name,
+            "predictor": layer.predictor,
+        }
         if layer.scale != 1.0:
-            composite[layer.name].attrs["scale_factor"] = layer.scale
-    return composite
+            attrs["scale_factor"] = layer.scale
+        data_vars[layer.name] = xr.DataArray(
+            array, dims=("y", "x"), coords=coords, attrs=attrs
+        )
+    return xr.Dataset(data_vars)

@@ -23,10 +23,9 @@ BYTES_PER_OBSERVATION_PIXEL = 59
 """Peak bytes held per pixel per granule while one block is composited.
 
 Measured from `composite._composite_block` with the default bands and
-indices (~46 B), plus the inputs' copy (~13 B: six int16 reflectance bands
-and a uint8 Fmask) that dask holds while concatenating per-granule chunks
-into the block's temporal stack. Revisit if bands, indices, or the kernel
-change.
+indices (~46 B), plus the block's input stack (~13 B: six int16 reflectance
+bands and a uint8 Fmask) that `composite._composite_window` reads it into.
+Revisit if bands, indices, or the kernel change.
 """
 
 BASELINE_BYTES = 512 * 2**20
