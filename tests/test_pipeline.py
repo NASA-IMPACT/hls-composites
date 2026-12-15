@@ -1,5 +1,5 @@
-import os
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -10,6 +10,7 @@ import pytest
 import xarray as xr
 
 from hls_composites import pipeline
+from hls_composites.bands import DEFAULT_BANDS
 from hls_composites.models import DateRange, Granule
 from hls_composites.pipeline import (
     LocalDestination,
@@ -45,7 +46,11 @@ def stages(monkeypatch, tmp_path):
             return xr.DataArray(np.ones((2, 2), dtype=np.uint8))
 
     def fake_build(granules, **kwargs):
-        captured["build"] = {"n": len(granules), "kwargs": kwargs}
+        captured["build"] = {
+            "n": len(granules),
+            "granules": list(granules),
+            "kwargs": kwargs,
+        }
         return FakeDataset()
 
     def fake_write(computed, dest, tile, date_range, **kwargs):
@@ -55,7 +60,18 @@ def stages(monkeypatch, tmp_path):
         captured["write"] = {"dest": dest, "rasters": rasters}
         return rasters
 
+    def fake_download(s3, granules, bands, dest, **kwargs):
+        captured["download"] = {
+            "client": s3,
+            "granules": list(granules),
+            "bands": list(bands),
+            "dest": dest,
+            "dest_existed": dest.is_dir(),
+        }
+        return [replace(g, path=str(dest / "local")) for g in granules]
+
     monkeypatch.setattr(pipeline, "scan_bucket_for_granules", fake_scan)
+    monkeypatch.setattr(pipeline, "download_granules", fake_download)
     monkeypatch.setattr(pipeline, "build_composite", fake_build)
     monkeypatch.setattr(pipeline, "write_rasters", fake_write)
     # Reads the inputs' own metadata, which these stubs do not produce.
@@ -259,11 +275,11 @@ class TestReaderRole:
         from contextlib import contextmanager
 
         @contextmanager
-        def fake_env(role_arn, **kwargs):
+        def fake_session(role_arn, **kwargs):
             seen["role_arn"] = role_arn
             yield boto3.Session()
 
-        monkeypatch.setattr(pipeline, "assumed_role_env", fake_env)
+        monkeypatch.setattr(pipeline, "assumed_role_session", fake_session)
 
         run(LocalDestination(tmp_path), role_arn="arn:aws:iam::1:role/r")
 
@@ -415,33 +431,76 @@ class TestPlatforms:
         assert written["platforms"] == PLATFORMS
 
 
-class TestRequesterPays:
-    def test_reads_are_billed_to_the_requester(self, stages, monkeypatch, tmp_path):
-        """Set during discovery, which is when GDAL and boto3 need it."""
-        monkeypatch.delenv("AWS_REQUEST_PAYER", raising=False)
-        seen: list[str | None] = []
+class TestStaging:
+    def test_inputs_are_downloaded_with_the_discovery_client(
+        self, stages, monkeypatch, tmp_path
+    ):
+        seen: dict = {}
+        original_scan = pipeline.scan_bucket_for_granules
 
-        original = pipeline.scan_bucket_for_granules
-
-        def recording_scan(*args, **kwargs):
-            seen.append(os.environ.get("AWS_REQUEST_PAYER"))
-            return original(*args, **kwargs)
+        def recording_scan(client, *args, **kwargs):
+            seen["scan_client"] = client
+            return original_scan(client, *args, **kwargs)
 
         monkeypatch.setattr(pipeline, "scan_bucket_for_granules", recording_scan)
 
         run(LocalDestination(tmp_path))
 
-        assert seen == ["requester"]
+        assert stages["download"]["client"] is seen["scan_client"]
+        assert stages["download"]["granules"] == GRANULES
+        assert stages["download"]["bands"] == DEFAULT_BANDS
+        assert stages["download"]["dest_existed"]
 
-    def test_the_variable_does_not_leak_past_the_reads(
+    def test_the_composite_reads_the_local_copies(self, stages, tmp_path):
+        run(LocalDestination(tmp_path))
+
+        dest = stages["download"]["dest"]
+        assert stages["build"]["granules"] == [
+            replace(g, path=str(dest / "local")) for g in GRANULES
+        ]
+        assert stages["build"]["kwargs"]["bands"] == DEFAULT_BANDS
+
+    def test_downloads_stay_out_of_the_output(self, stages, tmp_path):
+        run(LocalDestination(tmp_path))
+
+        assert not stages["download"]["dest"].is_relative_to(tmp_path)
+
+    def test_downloads_are_removed_after_the_run(self, stages, tmp_path):
+        run(LocalDestination(tmp_path))
+
+        assert not stages["download"]["dest"].exists()
+
+    def test_downloads_are_removed_when_the_run_fails(
         self, stages, monkeypatch, tmp_path
     ):
-        """The upload runs unbilled, as its own identity."""
-        monkeypatch.delenv("AWS_REQUEST_PAYER", raising=False)
+        def boom(*args, **kwargs):
+            raise RuntimeError("composite failed")
+
+        monkeypatch.setattr(pipeline, "build_composite", boom)
+
+        with pytest.raises(RuntimeError, match="composite failed"):
+            run(LocalDestination(tmp_path))
+
+        assert not stages["download"]["dest"].exists()
+
+    def test_nothing_is_downloaded_without_granules(self, stages, tmp_path):
+        stages["granules"] = []
 
         run(LocalDestination(tmp_path))
 
-        assert "AWS_REQUEST_PAYER" not in os.environ
+        assert "download" not in stages
+
+    def test_metadata_names_the_remote_inputs(self, stages, monkeypatch, tmp_path):
+        written: dict = {}
+        monkeypatch.setattr(
+            pipeline,
+            "write_metadata",
+            lambda *a, inputs, **k: written.update(inputs=list(inputs)) or [],
+        )
+
+        run(LocalDestination(tmp_path))
+
+        assert written["inputs"] == GRANULES
 
 
 class TestCredentialFreshness:
@@ -460,17 +519,14 @@ class TestCredentialFreshness:
         boto3.client("sts")  # populate the default session, as assume_role does
 
         @contextmanager
-        def fake_env(role_arn, **kwargs):
-            monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ASSUMED")
-            monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "assumed-secret")
-            monkeypatch.setenv("AWS_SESSION_TOKEN", "token")
+        def fake_session(role_arn, **kwargs):
             yield boto3.Session(
                 aws_access_key_id="ASSUMED",
                 aws_secret_access_key="assumed-secret",
                 aws_session_token="token",
             )
 
-        monkeypatch.setattr(pipeline, "assumed_role_env", fake_env)
+        monkeypatch.setattr(pipeline, "assumed_role_session", fake_session)
 
         seen: dict = {}
         original = pipeline.scan_bucket_for_granules

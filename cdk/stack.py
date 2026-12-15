@@ -67,6 +67,7 @@ class HlsCompositesStack(Stack):
             vpc=self.vpc,
             instance_classes=settings.BATCH_INSTANCE_CLASSES,
             max_vcpu=settings.BATCH_MAX_VCPU,
+            volume_gb=settings.BATCH_INSTANCE_VOLUME_GB,
             ami_id=settings.MCP_AMI_ID,
             stage=settings.STAGE,
             job_queue_name=f"hls-composites-{settings.STAGE}-job-queue",

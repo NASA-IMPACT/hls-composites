@@ -148,3 +148,8 @@ class StackSettings(BaseSettings):
 
     # Cluster scaling max
     BATCH_MAX_VCPU: int = 16
+
+    # Root EBS volume size of each Batch instance. Every job on an instance
+    # downloads its input bands to this volume: about 30 MB per granule, so
+    # about 7 GB for a 225-granule month.
+    BATCH_INSTANCE_VOLUME_GB: int = 100

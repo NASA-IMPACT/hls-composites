@@ -8,12 +8,13 @@ from aws_cdk import (
 )
 from constructs import Construct
 
-COMPUTE_ENVIRONMENT_REVISION = 2
+COMPUTE_ENVIRONMENT_REVISION = 3
 """Carried into the ComputeEnvironment's construct id; increment it to replace it.
 
 With a custom service role, Batch rejects a CloudFormation update to the
 compute environment whenever the update resends `ComputeResources`, which it
-does even when only a top-level property such as `EcsSettings` changed. A new
+does even when only a top-level property such as `EcsSettings` changed, and
+whenever the launch template gets a new version. A new
 construct id applies such a change instead: CloudFormation creates the new
 compute environment, repoints the job queue, then deletes the old one.
 """
@@ -30,6 +31,7 @@ class BatchInfra(Construct):
         vpc: ec2.IVpc,
         instance_classes: list[str] | None,
         max_vcpu: int,
+        volume_gb: int,
         ami_id: str,
         job_queue_name: str,
         stage: str,
@@ -48,6 +50,8 @@ class BatchInfra(Construct):
             classes.
         max_vcpu:
             Maximum number of vCPUs in the ComputeEnvironment.
+        volume_gb:
+            Size of each instance's root EBS volume, in GiB.
         ami_id:
             AWS Batch EC2 instance AMI identifier, OR the name of an SSM parameter
             holding the AMI ID prefixed by `resolve:ssm:` (e.g.
@@ -98,6 +102,17 @@ class BatchInfra(Construct):
             "LaunchTemplate",
             machine_image=ec2_machine_image,
             user_data=multipart_user_data,
+            block_devices=[
+                ec2.BlockDevice(
+                    # The root device of the Amazon Linux 2023 ECS AMIs.
+                    device_name="/dev/xvda",
+                    volume=ec2.BlockDeviceVolume.ebs(
+                        volume_gb,
+                        volume_type=ec2.EbsDeviceVolumeType.GP3,
+                        delete_on_termination=True,
+                    ),
+                )
+            ],
         )
 
         # SSM read access lets the instances resolve the AMI parameter at launch.
