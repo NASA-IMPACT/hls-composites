@@ -226,3 +226,27 @@ def test_athena_workgroup_is_named_per_stage(template):
     (prod_workgroup,) = resources_of(prod, "AWS::Athena::WorkGroup")
 
     assert dev_workgroup["Properties"]["Name"] != prod_workgroup["Properties"]["Name"]
+
+
+def root_volume(template: assertions.Template) -> dict:
+    (launch_template,) = resources_of(template, "AWS::EC2::LaunchTemplate")
+    mappings = launch_template["Properties"]["LaunchTemplateData"][
+        "BlockDeviceMappings"
+    ]
+    (root,) = [m for m in mappings if m["DeviceName"] == "/dev/xvda"]
+    return root["Ebs"]
+
+
+def test_instances_get_a_root_volume_sized_for_downloaded_inputs(template):
+    """Jobs on one instance share its root volume for their downloaded inputs."""
+    assert root_volume(template) == {
+        "VolumeSize": 100,
+        "VolumeType": "gp3",
+        "DeleteOnTermination": True,
+    }
+
+
+def test_root_volume_size_is_configurable():
+    template = synth(build_settings(BATCH_INSTANCE_VOLUME_GB=250))
+
+    assert root_volume(template)["VolumeSize"] == 250
