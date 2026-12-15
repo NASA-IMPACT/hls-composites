@@ -13,13 +13,27 @@ Works on either plan; pass --plan-key for the forward one.
     scripts/backfill-rewind --bucket ... --year-month 2016-06 --set-cursor 5000
     scripts/backfill-rewind --bucket ... --year-month 2016-06 --skip
     scripts/backfill-rewind --bucket ... --year-month 2016-06 --to-front
+
+--append and --prepend add an unstarted dense segment for a month the plan does
+not hold yet. Its units come from the plan's tile list, which must still match
+the plan's `plan_version`. Pass --tile-list-key if the list is not at the
+default key.
+
+    scripts/backfill-rewind --bucket ... --year-month 2026-11 --prepend
+    scripts/backfill-rewind --bucket ... --year-month 2026-11 --append
 """
 
 import argparse
 
 import boto3
 
-from hls_composites.backfill.state import DEFAULT_PLAN_KEY, PlanStore
+from hls_composites.backfill.plan import BackfillPlan, Segment
+from hls_composites.backfill.state import (
+    DEFAULT_BACKFILL_TILE_LIST_KEY,
+    DEFAULT_PLAN_KEY,
+    PlanNotFoundError,
+    PlanStore,
+)
 from hls_composites.models import YearMonth
 
 
@@ -40,6 +54,14 @@ def parse_args() -> argparse.Namespace:
         "--show", action="store_true", help="Print every segment, including unstarted"
     )
     parser.add_argument("--year-month", type=year_month, help="Segment to edit")
+    parser.add_argument(
+        "--tile-list-key",
+        default=DEFAULT_BACKFILL_TILE_LIST_KEY,
+        help=(
+            "Plan tile list for --append/--prepend "
+            f"(default {DEFAULT_BACKFILL_TILE_LIST_KEY})"
+        ),
+    )
 
     action = parser.add_mutually_exclusive_group()
     action.add_argument(
@@ -52,7 +74,43 @@ def parse_args() -> argparse.Namespace:
     action.add_argument(
         "--to-front", action="store_true", help="Move the segment to the head"
     )
+    action.add_argument(
+        "--append", action="store_true", help="Add a new segment at the tail"
+    )
+    action.add_argument(
+        "--prepend", action="store_true", help="Add a new segment at the head"
+    )
     return parser.parse_args()
+
+
+def new_segment(
+    store: PlanStore, plan: BackfillPlan, tile_list_key: str, ym: YearMonth
+) -> Segment:
+    """An unstarted dense segment for `ym`, checked against the plan.
+
+    A dense segment indexes into the plan's tile list, so the list must still
+    hash to `plan_version`.
+    """
+    existing = [s for s in plan.segments if s.year_month == ym]
+    if existing:
+        raise SystemExit(
+            f"{len(existing)} segment(s) for {ym} already in {store.plan_key}; "
+            f"use --reset to re-run it"
+        )
+    try:
+        tiles, digest = store.read_tile_list(tile_list_key)
+    except PlanNotFoundError:
+        raise SystemExit(
+            f"no tile list at s3://{store.bucket}/{tile_list_key}"
+        ) from None
+    if digest != plan.plan_version:
+        raise SystemExit(
+            f"s3://{store.bucket}/{tile_list_key} has digest {digest}, but the "
+            f"plan was built against {plan.plan_version}"
+        )
+    if not tiles:
+        raise SystemExit(f"tile list s3://{store.bucket}/{tile_list_key} is empty")
+    return Segment(year_month=ym, submitted_count=0, total_count=len(tiles))
 
 
 def report(plan, show_all: bool) -> None:
@@ -86,6 +144,20 @@ def main() -> None:
         report(plan, show_all=args.show)
         return
 
+    if args.append or args.prepend:
+        segment = new_segment(store, plan, args.tile_list_key, args.year_month)
+        if args.prepend:
+            plan.segments.insert(0, segment)
+        else:
+            plan.segments.append(segment)
+        store.update(stored)
+        where = "head" if args.prepend else "tail"
+        print(
+            f"{args.year_month}: added {segment.total_count:,} units at the "
+            f"{where} of {args.plan_key}"
+        )
+        return
+
     matches = [s for s in plan.segments if s.year_month == args.year_month]
     if not matches:
         raise SystemExit(f"no segment for {args.year_month} in {args.plan_key}")
@@ -110,7 +182,8 @@ def main() -> None:
         plan.segments.insert(0, segment)
     else:
         raise SystemExit(
-            "nothing to do; pass one of --reset/--set-cursor/--skip/--to-front"
+            "nothing to do; pass one of --reset/--set-cursor/--skip/--to-front/"
+            "--append/--prepend"
         )
 
     store.update(stored)
