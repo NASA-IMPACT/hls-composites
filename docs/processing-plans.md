@@ -158,3 +158,13 @@ scripts/backfill-rewind --bucket ... --year-month 2016-06 --to-front
 ```
 
 It refuses to edit a month with more than one segment. Edit those plans by hand.
+
+`--prepend` and `--append` add an unstarted dense segment for a month that the plan does not hold yet. `--prepend`
+puts it at the head of the plan, and `--append` puts it at the tail. The segment uses the plan tile list, which
+defaults to `tiles/backfill.txt`. Pass `--tile-list-key` for another key. The script refuses if the list digest does not
+match `plan_version`.
+
+```bash
+scripts/backfill-rewind --bucket ... --year-month 2026-11 --prepend
+scripts/backfill-rewind --bucket ... --year-month 2026-11 --append
+```
