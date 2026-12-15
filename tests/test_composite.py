@@ -294,8 +294,8 @@ def test_band_std_all_masked_pixel_is_zero():
     assert result[0, 0] == 0
 
 
-def _stack_opener(reflectance, fmask, dates):
-    """Granules for a stack, and an opener serving each band as a DataArray."""
+def _stack_reader(reflectance, fmask, dates):
+    """Granules for a stack, a reader serving their windows, and their grid."""
     granules = [
         Granule(path=f"s3://bucket/g{i}", satellite="L30", date=d)
         for i, d in enumerate(dates)
@@ -305,18 +305,23 @@ def _stack_opener(reflectance, fmask, dates):
         for i, g in enumerate(granules)
         for spec in DEFAULT_BANDS
     }
-    return granules, lambda url: xr.DataArray(band_data[url], dims=("y", "x"))
+
+    def read_window(url: str, rows: slice, cols: slice) -> np.ndarray:
+        return band_data[url][rows, cols]
+
+    grid = xr.DataArray(np.zeros(fmask.shape[1:], dtype=np.uint8), dims=("y", "x"))
+    return granules, read_window, grid
 
 
 def _lazy_composite(fixture=None, **kwargs) -> xr.Dataset:
-    granules, opener = _stack_opener(*(fixture or _block_fixture()))
-    return build_composite(granules, opener=opener, **kwargs)
+    granules, read_window, grid = _stack_reader(*(fixture or _block_fixture()))
+    return build_composite(granules, read_window=read_window, grid=grid, **kwargs)
 
 
 @pytest.mark.parametrize("output", ["indexes", "bands"])
 def test_build_composite_lazy_reader_matches_block_kernel(output):
-    # The lazy rioxarray + xr.map_blocks path must produce exactly what the
-    # direct numpy kernel produces on the same stack.
+    # The lazy per-block path must produce exactly what the direct numpy
+    # kernel produces on the same stack.
     result = _lazy_composite(output=output).compute()
 
     expected = _composite_block(*_block_fixture(), output=output)
@@ -538,10 +543,12 @@ def test_select_best_index_breaks_even_stack_ties_toward_the_earlier_observation
 def test_build_composite_selection_is_stable_under_granule_reordering_for_odd_stacks():
     # Three granules -> odd stack -> no tie, so the composite is identical
     # whatever order build_composite receives them in.
-    granules, opener = _stack_opener(*_block_fixture())
+    granules, read_window, grid = _stack_reader(*_block_fixture())
 
-    forward = build_composite(granules, opener=opener).compute()
-    shuffled = build_composite(granules[::-1], opener=opener).compute()
+    forward = build_composite(granules, read_window=read_window, grid=grid).compute()
+    shuffled = build_composite(
+        granules[::-1], read_window=read_window, grid=grid
+    ).compute()
 
     np.testing.assert_array_equal(forward["DOY"].values, shuffled["DOY"].values)
     np.testing.assert_array_equal(forward["NDVI"].values, shuffled["NDVI"].values)
@@ -664,21 +671,7 @@ def test_composite_block_emits_no_fmask_std():
 
 def test_build_composite_declares_a_predictor_per_variable():
     """Only the wide-ranging value bands are worth differencing."""
-    reflectance, fmask, dates = _fmask_fixture()
-    granules = [
-        Granule(path=f"s3://bucket/g{i}", satellite="L30", date=d)
-        for i, d in enumerate(dates)
-    ]
-    band_data: dict[str, np.ndarray] = {}
-    for i, granule in enumerate(granules):
-        for spec in DEFAULT_BANDS:
-            arr = fmask[i] if spec is FMASK else reflectance[spec][i]
-            band_data[asset_url(granule, spec)] = arr
-
-    def fake_opener(url: str) -> xr.DataArray:
-        return xr.DataArray(band_data[url], dims=("y", "x"))
-
-    result = build_composite(granules, opener=fake_opener).compute()
+    result = _lazy_composite(_fmask_fixture()).compute()
 
     predictors = {
         name: array.attrs["predictor"] for name, array in result.data_vars.items()
