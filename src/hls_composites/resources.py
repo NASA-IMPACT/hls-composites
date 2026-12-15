@@ -4,17 +4,20 @@ Each dask thread composites one spatial block holding the full temporal stack,
 so peak memory grows with threads x granules. Tiles where adjacent orbital
 paths overlap (common at high latitudes) can see several times the usual
 granule count, and running the usual number of threads on them gets the
-container killed for exceeding its memory limit.
+container killed for exceeding its memory limit. Peak memory also grows with
+the square of the block size, so a smaller block lets deep stacks keep more
+threads, or fit at all.
 """
 
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 import dask
 
-from hls_composites.composite import BLOCK_SIZE
+from hls_composites.composite import BLOCK_SIZE, INPUT_BLOCK_SIZE
 
 BYTES_PER_OBSERVATION_PIXEL = 59
 """Peak bytes held per pixel per granule while one block is composited.
@@ -31,6 +34,13 @@ BASELINE_BYTES = 512 * 2**20
 libraries, GDAL's block cache, and the composited outputs."""
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+BLOCK_SIZES = (BLOCK_SIZE, INPUT_BLOCK_SIZE)
+"""Candidate block sizes, largest first.
+
+Smaller blocks than the inputs' own tiling would read each input tile more
+than once.
+"""
 
 _CGROUP_V1_UNLIMITED = 2**62
 """cgroup v1 reports no limit as a page-aligned value near the int64 max."""
@@ -94,8 +104,32 @@ def default_max_workers() -> int:
     return os.cpu_count() or 1
 
 
-def workers_for(n_granules: int, memory_limit: int | None, max_workers: int) -> int:
-    """Choose how many dask threads fit a composite into `memory_limit`.
+@dataclass(frozen=True)
+class ComputePlan:
+    """How to run one composite within the container's memory.
+
+    Attributes
+    ----------
+    block_size : int
+        Spatial block edge length in pixels.
+    workers : int
+        Number of dask threads.
+    fits : bool
+        Whether the estimated peak memory fits the limit.
+    """
+
+    block_size: int
+    workers: int
+    fits: bool
+
+
+def plan_compute(
+    n_granules: int, memory_limit: int | None, max_workers: int
+) -> ComputePlan:
+    """Choose a block size and thread count that fit `memory_limit`.
+
+    Picks the block size that allows the most threads, up to `max_workers`.
+    On a tie it keeps the larger block, which means fewer dask tasks.
 
     Parameters
     ----------
@@ -103,18 +137,25 @@ def workers_for(n_granules: int, memory_limit: int | None, max_workers: int) -> 
         Number of granules being composited.
     memory_limit : int or None
         Bytes available to the process. None means unknown or unlimited,
-        in which case `max_workers` is used as-is.
+        in which case the largest block and `max_workers` are used.
     max_workers : int
         Upper bound on threads.
 
     Returns
     -------
-    int
-        Thread count between 1 and `max_workers`. Never below 1, even when
-        a single thread is estimated to exceed `memory_limit`.
+    ComputePlan
+        Never fewer than 1 thread. If even 1 thread on the smallest block is
+        estimated to exceed `memory_limit`, `fits` is False.
     """
     if memory_limit is None:
-        return max_workers
-    per_thread = block_bytes(n_granules)
-    fits = (memory_limit - BASELINE_BYTES) // per_thread if per_thread else max_workers
-    return max(1, min(max_workers, fits))
+        return ComputePlan(BLOCK_SIZES[0], max_workers, fits=True)
+    plans = []
+    for block_size in BLOCK_SIZES:
+        per_thread = max(1, block_bytes(n_granules, block_size))
+        fitting = (memory_limit - BASELINE_BYTES) // per_thread
+        if fitting >= 1:
+            plans.append(ComputePlan(block_size, min(max_workers, fitting), True))
+    if not plans:
+        return ComputePlan(BLOCK_SIZES[-1], 1, fits=False)
+    # max() returns the first of equal keys, and BLOCK_SIZES is largest first.
+    return max(plans, key=lambda plan: plan.workers)

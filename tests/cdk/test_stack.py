@@ -3,8 +3,8 @@ import json
 import pytest
 from aws_cdk import App, assertions
 
+from hls_composites.backfill.outcomes import NO_INPUTS_STATE
 from hls_composites.exit_codes import NO_INPUTS
-from hls_constructs.job_monitoring import NO_INPUTS_STATE
 from settings import StackSettings
 from stack import HlsCompositesStack
 

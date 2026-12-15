@@ -181,23 +181,26 @@ class TestDaskThreads:
             run(LocalDestination(tmp_path))
 
         assert stages["num_workers"] == 4
+        assert stages["build"]["kwargs"]["block_size"] == 512
 
-    def test_large_stack_reduces_threads(self, stages, monkeypatch, tmp_path):
+    def test_deep_stack_shrinks_blocks(self, stages, monkeypatch, tmp_path):
         monkeypatch.setattr(pipeline, "container_memory_limit", lambda: 3600 * 2**20)
-        stages["granules"] = self.granules(183)
+        stages["granules"] = self.granules(231)
         messages: list[str] = []
 
         with dask.config.set(num_workers=4):
             run(LocalDestination(tmp_path), on_progress=messages.append)
 
-        assert stages["num_workers"] == 1
-        assert any("with 1 dask threads" in m for m in messages)
+        assert stages["num_workers"] == 3
+        assert stages["build"]["kwargs"]["block_size"] == 256
+        assert any("with 3 dask threads on 256 px blocks" in m for m in messages)
+        assert not any("exceeds" in m for m in messages)
 
     def test_warns_when_one_thread_is_estimated_not_to_fit(
         self, stages, monkeypatch, tmp_path
     ):
         monkeypatch.setattr(pipeline, "container_memory_limit", lambda: 3600 * 2**20)
-        stages["granules"] = self.granules(400)
+        stages["granules"] = self.granules(1000)
         messages: list[str] = []
 
         run(LocalDestination(tmp_path), on_progress=messages.append)

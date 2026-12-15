@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from hls_composites.backfill.plan import BackfillPlan, Segment
 from hls_composites.backfill.state import (
-    DEFAULT_TILE_LIST_KEY,
+    DEFAULT_FORWARD_TILE_LIST_KEY,
     PlanNotFoundError,
     PlanStore,
 )
@@ -119,7 +119,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     )
     result = open_month(
         store=store,
-        tile_list_key=os.environ.get("FORWARD_TILE_LIST_KEY", DEFAULT_TILE_LIST_KEY),
+        tile_list_key=os.environ.get(
+            "FORWARD_TILE_LIST_KEY", DEFAULT_FORWARD_TILE_LIST_KEY
+        ),
         year_month=target_month(dt.datetime.now(dt.UTC).date()),
     )
     return result.to_dict()

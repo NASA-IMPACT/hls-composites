@@ -159,6 +159,13 @@ def test_json_round_trip_preserves_everything():
         segments=[
             Segment(YearMonth(2013, 4), 5, 10),
             Segment(YearMonth(2016, 6), 0, 3, tiles_key="subsets/2016-06-1.txt"),
+            Segment(
+                YearMonth(2016, 7),
+                0,
+                2,
+                tiles_key="subsets/2016-07-1.txt",
+                resubmit=True,
+            ),
         ],
     )
     assert BackfillPlan.from_json(plan.to_json()) == plan
@@ -167,6 +174,11 @@ def test_json_round_trip_preserves_everything():
 def test_json_omits_tiles_key_for_dense_segments():
     plan = BackfillPlan("sha256:abc", "src", [Segment(YearMonth(2013, 4), 0, 10)])
     assert "tiles_key" not in json.loads(plan.to_json())["segments"][0]
+
+
+def test_json_omits_resubmit_unless_set():
+    plan = BackfillPlan("sha256:abc", "src", [Segment(YearMonth(2013, 4), 0, 10)])
+    assert "resubmit" not in json.loads(plan.to_json())["segments"][0]
 
 
 def test_json_is_indented_for_hand_editing():

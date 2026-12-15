@@ -182,3 +182,72 @@ def test_submit_units_stops_at_the_first_failure():
 def test_submit_units_handles_an_empty_batch():
     submitter = BackfillSubmitter(FakeBatchClient(), QUEUE, JOB_DEF, OUTPUT_BUCKET)
     assert submitter.submit_units([]) == 0
+
+
+class FakeRecordStore:
+    """Answers next_group_attempt from a fixed map of entity to next attempt."""
+
+    def __init__(self, next_attempts):
+        self.next_attempts = next_attempts
+        self.calls = []
+
+    def next_group_attempt(
+        self, *, job_type, partition_fields, input_entity_ids, states
+    ):
+        self.calls.append(
+            {
+                "job_type": job_type,
+                "partition_fields": partition_fields,
+                "input_entity_ids": list(input_entity_ids),
+                "states": [state.name for state in states],
+            }
+        )
+        return max(self.next_attempts.get(e, 1) for e in input_entity_ids)
+
+
+def test_submit_unit_resubmit_uses_the_next_recorded_attempt():
+    client = FakeBatchClient()
+    records = FakeRecordStore({"16UEG_2016-06": 3})
+    submitter = BackfillSubmitter(
+        client, QUEUE, JOB_DEF, OUTPUT_BUCKET, record_store=records
+    )
+
+    submitter.submit_unit("16UEG", JUNE_2016, resubmit=True)
+
+    assert client.submitted[0]["parameters"]["bejm_attempt"] == "3"
+    assert records.calls[0]["input_entity_ids"] == ["16UEG_2016-06"]
+    assert records.calls[0]["partition_fields"] == {"year_month": "2016-06"}
+    assert "FAILURE_NO_INPUTS" in records.calls[0]["states"]
+
+
+def test_submit_unit_without_resubmit_never_reads_records():
+    client = FakeBatchClient()
+    records = FakeRecordStore({"16UEG_2016-06": 3})
+    submitter = BackfillSubmitter(
+        client, QUEUE, JOB_DEF, OUTPUT_BUCKET, record_store=records
+    )
+
+    submitter.submit_unit("16UEG", JUNE_2016)
+
+    assert client.submitted[0]["parameters"]["bejm_attempt"] == "1"
+    assert records.calls == []
+
+
+def test_submit_unit_resubmit_needs_a_record_store():
+    submitter = BackfillSubmitter(FakeBatchClient(), QUEUE, JOB_DEF, OUTPUT_BUCKET)
+    with pytest.raises(ValueError, match="record_store"):
+        submitter.submit_unit("16UEG", JUNE_2016, resubmit=True)
+
+
+def test_submit_units_passes_resubmit_to_each_unit():
+    client = FakeBatchClient()
+    records = FakeRecordStore({"14TPN_2016-06": 2, "14TPM_2016-06": 4})
+    submitter = BackfillSubmitter(
+        client, QUEUE, JOB_DEF, OUTPUT_BUCKET, record_store=records
+    )
+
+    units = [("14TPN", JUNE_2016), ("14TPM", JUNE_2016)]
+    assert submitter.submit_units(units, resubmit=True) == 2
+
+    attempts = [job["parameters"]["bejm_attempt"] for job in client.submitted]
+    assert attempts == ["2", "4"]
