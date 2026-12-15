@@ -37,7 +37,6 @@ from hls_composites.composite import (
     compute_basic_mask,
     compute_out_of_range_mask,
     observation_doy,
-    read_band_with_retry,
     select_best_index,
     to_reflectance,
     valid_count,
@@ -293,43 +292,6 @@ def test_band_std_all_masked_pixel_is_zero():
     all_nan_mask = np.ones((1, 1), dtype=bool)
     result = band_std(values, bad_pixel_mask, all_nan_mask)
     assert result[0, 0] == 0
-
-
-def test_read_band_with_retry_succeeds_first_try():
-    calls = []
-
-    def opener(url):
-        calls.append(url)
-        return np.array([[1, 2], [3, 4]])
-
-    result = read_band_with_retry("s3://x/y.tif", opener=opener)
-    assert result.tolist() == [[1, 2], [3, 4]]
-    assert calls == ["s3://x/y.tif"]
-
-
-def test_read_band_with_retry_succeeds_after_transient_failures(monkeypatch):
-    monkeypatch.setattr("hls_composites.composite.time.sleep", lambda _: None)
-    attempts = {"count": 0}
-
-    def opener(url):
-        attempts["count"] += 1
-        if attempts["count"] < 3:
-            raise OSError("transient")
-        return np.array([[1]])
-
-    result = read_band_with_retry("s3://x/y.tif", max_retries=3, opener=opener)
-    assert result.tolist() == [[1]]
-    assert attempts["count"] == 3
-
-
-def test_read_band_with_retry_raises_after_exhausting_retries(monkeypatch):
-    monkeypatch.setattr("hls_composites.composite.time.sleep", lambda _: None)
-
-    def opener(url):
-        raise OSError("permanent failure")
-
-    with pytest.raises(OSError, match="permanent failure"):
-        read_band_with_retry("s3://x/y.tif", max_retries=2, opener=opener)
 
 
 def _stack_opener(reflectance, fmask, dates):

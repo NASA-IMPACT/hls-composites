@@ -16,12 +16,7 @@ from pathlib import Path
 import boto3
 import dask
 
-from hls_composites.aws import (
-    assumed_role_env,
-    gdal_read_env,
-    requester_pays_env,
-    upload_directory,
-)
+from hls_composites.aws import assumed_role_session, upload_directory
 from hls_composites.bands import DEFAULT_BANDS
 from hls_composites.browse import write_browse_images
 from hls_composites.composite import (
@@ -125,11 +120,7 @@ def create_composite(
         else:
             work_dir = destination.directory
 
-        with (
-            requester_pays_env(),
-            gdal_read_env(),
-            assumed_role_env(role_arn) as session,
-        ):
+        with assumed_role_session(role_arn) as session:
             on_progress(
                 f"Reading via assumed role {role_arn}"
                 if role_arn

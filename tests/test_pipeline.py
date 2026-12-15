@@ -1,4 +1,3 @@
-import os
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
@@ -276,11 +275,11 @@ class TestReaderRole:
         from contextlib import contextmanager
 
         @contextmanager
-        def fake_env(role_arn, **kwargs):
+        def fake_session(role_arn, **kwargs):
             seen["role_arn"] = role_arn
             yield boto3.Session()
 
-        monkeypatch.setattr(pipeline, "assumed_role_env", fake_env)
+        monkeypatch.setattr(pipeline, "assumed_role_session", fake_session)
 
         run(LocalDestination(tmp_path), role_arn="arn:aws:iam::1:role/r")
 
@@ -504,35 +503,6 @@ class TestStaging:
         assert written["inputs"] == GRANULES
 
 
-class TestRequesterPays:
-    def test_reads_are_billed_to_the_requester(self, stages, monkeypatch, tmp_path):
-        """Set during discovery, which is when GDAL and boto3 need it."""
-        monkeypatch.delenv("AWS_REQUEST_PAYER", raising=False)
-        seen: list[str | None] = []
-
-        original = pipeline.scan_bucket_for_granules
-
-        def recording_scan(*args, **kwargs):
-            seen.append(os.environ.get("AWS_REQUEST_PAYER"))
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(pipeline, "scan_bucket_for_granules", recording_scan)
-
-        run(LocalDestination(tmp_path))
-
-        assert seen == ["requester"]
-
-    def test_the_variable_does_not_leak_past_the_reads(
-        self, stages, monkeypatch, tmp_path
-    ):
-        """The upload runs unbilled, as its own identity."""
-        monkeypatch.delenv("AWS_REQUEST_PAYER", raising=False)
-
-        run(LocalDestination(tmp_path))
-
-        assert "AWS_REQUEST_PAYER" not in os.environ
-
-
 class TestCredentialFreshness:
     """boto3's default session caches the first credentials it resolves."""
 
@@ -549,17 +519,14 @@ class TestCredentialFreshness:
         boto3.client("sts")  # populate the default session, as assume_role does
 
         @contextmanager
-        def fake_env(role_arn, **kwargs):
-            monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ASSUMED")
-            monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "assumed-secret")
-            monkeypatch.setenv("AWS_SESSION_TOKEN", "token")
+        def fake_session(role_arn, **kwargs):
             yield boto3.Session(
                 aws_access_key_id="ASSUMED",
                 aws_secret_access_key="assumed-secret",
                 aws_session_token="token",
             )
 
-        monkeypatch.setattr(pipeline, "assumed_role_env", fake_env)
+        monkeypatch.setattr(pipeline, "assumed_role_session", fake_session)
 
         seen: dict = {}
         original = pipeline.scan_bucket_for_granules

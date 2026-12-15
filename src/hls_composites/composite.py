@@ -1,13 +1,11 @@
 """Composite creation: masking, median-EVI2 selection, aggregation."""
 
-import time
 from collections.abc import Callable
 from datetime import date
 from functools import partial
 from typing import Literal
 
 import numpy as np
-import rasterio as rio
 import rioxarray
 import xarray as xr
 
@@ -39,7 +37,7 @@ QA_BIT = {
 
 
 def asset_url(granule: Granule, band: BandSpec) -> str:
-    """Build the S3 URI for one band asset of a granule.
+    """Build the URI or local path of one band asset of a granule.
 
     Parameters
     ----------
@@ -51,7 +49,7 @@ def asset_url(granule: Granule, band: BandSpec) -> str:
     Returns
     -------
     str
-        Full S3 URI of the band's GeoTIFF asset.
+        The band's GeoTIFF asset, under `granule.path`.
     """
     band_code = band.code[granule.satellite]
     return f"{granule.path}.{band_code}.tif"
@@ -515,54 +513,6 @@ def _composite_block(
     return out
 
 
-def _default_opener(url: str) -> np.ndarray:
-    with rio.open(url) as src:
-        return src.read(1)
-
-
-def read_band_with_retry[ReadResult](
-    url: str,
-    max_retries: int = 3,
-    delay: float = 3.0,
-    opener: Callable[[str], ReadResult] = _default_opener,  # type: ignore[assignment]
-) -> ReadResult:
-    """Read one band asset, retrying transient failures.
-
-    Parameters
-    ----------
-    url : str
-        S3 or local URL of the band's GeoTIFF asset (see `asset_url`).
-    max_retries : int, optional
-        Maximum number of attempts before giving up, by default 3.
-    delay : float, optional
-        Seconds to wait between attempts, by default 3.0.
-    opener : callable, optional
-        Function taking a URL and returning a 2D array; defaults to
-        reading band 1 via rasterio. Overridable for testing.
-
-    Returns
-    -------
-    numpy.ndarray
-        The band's pixel data.
-
-    Raises
-    ------
-    Exception
-        Whatever `opener` raised on the last attempt, if every attempt
-        failed.
-    """
-    last_error: Exception | None = None
-    for attempt in range(max_retries):
-        try:
-            return opener(url)
-        except Exception as e:  # noqa: BLE001  any read failure is retryable
-            last_error = e
-            if attempt < max_retries - 1:
-                time.sleep(delay)
-    assert last_error is not None
-    raise last_error
-
-
 INPUT_BLOCK_SIZE = 256
 """Internal tile size of the HLS input COGs."""
 
@@ -580,7 +530,7 @@ def _default_da_opener(url: str, block_size: int = BLOCK_SIZE) -> xr.DataArray:
     Parameters
     ----------
     url : str
-        S3 or local URL of the band's GeoTIFF asset (see `asset_url`).
+        Location of the band's GeoTIFF asset (see `asset_url`).
     block_size : int, optional
         Spatial chunk edge length in pixels, by default `BLOCK_SIZE`.
 
@@ -652,8 +602,8 @@ def build_composite(
     Parameters
     ----------
     granules : list of Granule
-        Granules to composite, typically from `scan_bucket_for_granules`.
-        Must be non-empty.
+        Granules to composite, typically local copies from
+        `download_granules`. Must be non-empty.
     bands : list of BandSpec or None, optional
         Reflectance + QA bands to read, defaulting to `DEFAULT_BANDS` when None.
         Every band is read whatever `output` is, since the QA band drives
@@ -666,9 +616,9 @@ def build_composite(
         Whether to composite the spectral indices (the default) or the raw
         reflectance bands.
     opener : callable or None, optional
-        Function taking a URL and returning a lazy `(y, x)` DataArray, passed
-        through to `read_band_with_retry`. None opens each asset with
-        rioxarray, chunked at `block_size`. Overridable for testing.
+        Function taking a URL and returning a lazy `(y, x)` DataArray. None
+        opens each asset with rioxarray, chunked at `block_size`. Overridable
+        for testing.
     block_size : int, optional
         Spatial block edge length in pixels, by default `BLOCK_SIZE`. Peak
         memory per dask thread grows with its square (see
@@ -698,9 +648,7 @@ def build_composite(
 
     data_vars: dict[str, xr.DataArray] = {}
     for band in bands:
-        arrays = [
-            read_band_with_retry(asset_url(g, band), opener=opener) for g in granules
-        ]
+        arrays = [opener(asset_url(g, band)) for g in granules]
         data_vars[band.name] = xr.concat(arrays, dim="time")
     stacked = xr.Dataset(data_vars).chunk(
         {"time": -1, "y": block_size, "x": block_size}

@@ -100,18 +100,13 @@ services:
       - *mount-src
       - *mount-docker
     environment:
-      # boto3 -> RustFS (discovery). Path-style addressing via the mounted config.
+      # boto3 -> RustFS. Path-style addressing via the mounted config.
       AWS_ENDPOINT_URL_S3: http://rustfs:9000
       AWS_CONFIG_FILE: /app/docker/aws-config
       AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
       AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin}
       AWS_DEFAULT_REGION: us-east-1
-      # GDAL / rasterio -> RustFS (band reads over /vsis3/).
-      AWS_S3_ENDPOINT: rustfs:9000
-      AWS_HTTPS: "NO"
-      AWS_VIRTUAL_HOSTING: "FALSE"
       AWS_EC2_METADATA_DISABLED: "true"
-      GDAL_DISABLE_READDIR_ON_OPEN: "EMPTY_DIR"
 
 volumes:
   rustfs-data:
